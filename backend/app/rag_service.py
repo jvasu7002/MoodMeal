@@ -25,6 +25,7 @@ if not api_key:
 # =====================================================
 
 client = genai.Client(
+    http_options=genai.types.HttpOptions(timeout=24000),
     api_key=api_key
 )
 
@@ -708,75 +709,6 @@ Budget:
 
 
     # =================================================
-    # DEBUG INFORMATION
-    # =================================================
-
-    print(
-        "\n===== RAG REQUEST =====",
-        flush=True,
-    )
-
-    print(
-        "User Query:",
-        user_query,
-        flush=True,
-    )
-
-    print(
-        "Intent:",
-        "HOME_COOKING" if home_cooking else "FOOD_RECOMMENDATION",
-        flush=True,
-    )
-
-    print(
-        "Mood:",
-        mood,
-        flush=True,
-    )
-
-    print(
-        "Diet:",
-        diet,
-        flush=True,
-    )
-
-    print(
-        "Cuisine:",
-        cuisine,
-        flush=True,
-    )
-
-    print(
-        "Profile Budget:",
-        budget,
-        flush=True,
-    )
-
-    print(
-        "Explicit Budget:",
-        explicit_budget,
-        flush=True,
-    )
-
-    print(
-        "Effective Budget:",
-        effective_budget,
-        flush=True,
-    )
-
-    print(
-        "Retrieved Chunks:",
-        len(results),
-        flush=True,
-    )
-
-    print(
-        "========================",
-        flush=True,
-    )
-
-
-    # =================================================
     # FALLBACK IF KNOWLEDGE IS UNAVAILABLE
     # =================================================
 
@@ -1111,6 +1043,13 @@ Do not discuss internal processing.
             contents=user_prompt,
             config=genai.types.GenerateContentConfig(
                 system_instruction=system_prompt,
+                safety_settings=[
+                    genai.types.SafetySetting(
+                        category="HARM_CATEGORY_" + category,
+                        threshold="BLOCK_MEDIUM_AND_ABOVE",
+                    )
+                    for category in ("HARASSMENT", "HATE_SPEECH", "SEXUALLY_EXPLICIT", "DANGEROUS_CONTENT")
+                ],
                 temperature=0.35,
                 max_output_tokens=600,
             ),
@@ -1121,6 +1060,9 @@ Do not discuss internal processing.
         # VALIDATE RESPONSE
         # =================================================
 
+        if not response.candidates or response.candidates[0].finish_reason not in ("STOP", "MAX_TOKENS"):
+            from app.protection import SAFE_REPLY
+            return SAFE_REPLY
         answer = response.text
 
         if not answer:
@@ -1150,26 +1092,6 @@ Do not discuss internal processing.
     # =================================================
 
     except Exception as e:
-
-        print(
-            "\n===== GEMINI ERROR =====",
-            flush=True,
-        )
-
-        print(
-            str(e),
-            flush=True,
-        )
-
-        print(
-            "Using local RAG fallback...",
-            flush=True,
-        )
-
-        print(
-            "========================",
-            flush=True,
-        )
 
         return generate_fallback_answer(
             user_query=user_query,

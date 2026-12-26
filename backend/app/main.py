@@ -1,13 +1,21 @@
 import asyncio
 
 from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Depends
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from app.account import router as accounts, identity
+from app.pages import router as pages
+from app.protection import (
+    Discovery, Question, protect_logs, validate_legacy, safe_answer, unsafe, SAFE_REPLY,
+)
 import httpx
 import re
 
 from app.services.restaurant_service import fetch_restaurants
 from app.services.recommendation_service import recommend_restaurants
 from app.rag_service import generate_rag_answer
+from app.campaign_service import new_year_campaign_config
 
 
 # =====================================================
@@ -22,19 +30,52 @@ app = FastAPI(
 
 
 # =====================================================
-# CORS
-# =====================================================
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Mobile clients and same-origin account pages do not need credentialed CORS.
+protect_logs()
+app.include_router(accounts)
+app.include_router(pages)
 
 
-# =====================================================
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request, exc):
+    return JSONResponse({"detail": "Invalid request fields."}, status_code=422)
+
+
+@app.middleware("http")
+async def private_responses(request, call_next):
+    if request.method == "POST":
+        size = request.headers.get("content-length", "")
+        if not size.isdecimal() or len(size) > 6 or int(size) > 65536:
+            return JSONResponse({"detail": "Invalid request size."}, status_code=413)
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; style-src 'self'; script-src 'self'; "
+        "connect-src 'self' https://identitytoolkit.googleapis.com; "
+        "frame-ancestors 'none'; form-action 'none'; base-uri 'none'"
+    )
+    return response
+
+
+@app.post("/ai-recommendation")
+async def ask(body: Question, claims=Depends(identity)):
+    try:
+        result = await asyncio.wait_for(ai_recommendation(**body.model_dump()), 48)
+    except asyncio.TimeoutError:
+        raise HTTPException(504, "Please retry later.") from None
+    return {key: result[key] for key in ("recommendation", "restaurants", "restaurant_count")}
+
+
+@app.post("/recommendations")
+async def discover(body: Discovery, claims=Depends(identity)):
+    try:
+        result = await asyncio.wait_for(get_recommendations(**body.model_dump()), 24)
+    except asyncio.TimeoutError:
+        raise HTTPException(504, "Please retry later.") from None
+    return {"recommendations": result["recommendations"], "count": result["count"]}
+
 # ROOT
 # =====================================================
 
@@ -55,6 +96,15 @@ async def health_check():
     return {
         "status": "healthy"
     }
+
+
+# =====================================================
+# SEASONAL CAMPAIGN — public read-only configuration
+# =====================================================
+
+@app.get("/campaign/new-year-2027")
+async def get_new_year_campaign():
+    return new_year_campaign_config()
 
 
 # =====================================================
@@ -195,10 +245,7 @@ async def get_restaurants(
 
     except Exception as e:
 
-        print(
-            f"Restaurant service error: {e}",
-            flush=True,
-        )
+        print("Restaurant service unavailable.", flush=True)
 
         raise HTTPException(
             status_code=503,
@@ -207,59 +254,10 @@ async def get_restaurants(
 
 
 # =====================================================
-# TEST RECOMMENDATIONS
-# =====================================================
-
-@app.get("/recommendations/test")
-async def test_recommendations():
-
-    test_restaurants = [
-
-        {
-            "type": "node",
-            "id": 1,
-            "lat": 28.6320,
-            "lon": 77.2190,
-            "tags": {
-                "name": "Test Indian Restaurant",
-                "amenity": "restaurant",
-                "cuisine": "indian",
-            },
-        },
-
-        {
-            "type": "node",
-            "id": 2,
-            "lat": 28.6400,
-            "lon": 77.2300,
-            "tags": {
-                "name": "Test Cafe",
-                "amenity": "cafe",
-                "cuisine": "cafe",
-            },
-        },
-    ]
-
-    results = recommend_restaurants(
-        restaurants=test_restaurants,
-        latitude=28.6328,
-        longitude=77.2197,
-        preferred_distance=5,
-        favorite_cuisines=["Indian"],
-        mood="happy",
-    )
-
-    return {
-        "count": len(results),
-        "recommendations": results,
-    }
-
-
-# =====================================================
 # RESTAURANT RECOMMENDATIONS
 # =====================================================
 
-@app.get("/recommendations")
+@app.get("/recommendations", deprecated=True)
 async def get_recommendations(
     latitude: float,
     longitude: float,
@@ -268,6 +266,7 @@ async def get_recommendations(
     favorite_cuisines: str = "",
 ):
 
+    validate_legacy(Discovery, locals())
     if not mood.strip():
         raise HTTPException(
             status_code=400,
@@ -539,7 +538,7 @@ def extract_explicit_places(user_query: str) -> list[str]:
 # AI RECOMMENDATION
 # =====================================================
 
-@app.get("/ai-recommendation")
+@app.get("/ai-recommendation", deprecated=True)
 async def ai_recommendation(
     user_query: str,
     mood: str,
@@ -548,49 +547,13 @@ async def ai_recommendation(
     budget: float,
     latitude: float | None = None,
     longitude: float | None = None,
+    radius_km: float = 5,
 ):
 
     # =================================================
-    # VALIDATION
-    # =================================================
-
-    if not user_query.strip():
-
-        raise HTTPException(
-            status_code=400,
-            detail="User query cannot be empty.",
-        )
-
-    if not mood.strip():
-
-        raise HTTPException(
-            status_code=400,
-            detail="Mood cannot be empty.",
-        )
-
-    if not diet.strip():
-
-        raise HTTPException(
-            status_code=400,
-            detail="Diet cannot be empty.",
-        )
-
-    if not cuisine.strip():
-
-        raise HTTPException(
-            status_code=400,
-            detail="Cuisine cannot be empty.",
-        )
-
-    if budget <= 0:
-
-        raise HTTPException(
-            status_code=400,
-            detail="Budget must be greater than 0.",
-        )
-
-
-    # =================================================
+    validate_legacy(Question, locals())
+    if any(unsafe(value) for value in (user_query, mood, diet, cuisine)):
+        return {"recommendation": SAFE_REPLY, "restaurants": [], "restaurant_count": 0}
     # BUDGET DETECTION
     # =================================================
 
@@ -613,57 +576,12 @@ async def ai_recommendation(
 
 
     # =================================================
-    # DEBUG LOG
-    # =================================================
-
-    print(
-        "\n============================"
-    )
-
-    print(
-        "===== RAG REQUEST ====="
-    )
-
-    print(
-        f"User Query: {user_query}"
-    )
-
-    print(
-        f"Mood: {mood}"
-    )
-
-    print(
-        f"Diet: {diet}"
-    )
-
-    print(
-        f"Cuisine: {cuisine}"
-    )
-
-    print(
-        f"Profile Budget: {budget}"
-    )
-
-    print(
-        f"Explicit Budget: {explicit_budget}"
-    )
-
-    print(
-        f"Effective Budget: {effective_budget}"
-    )
-
-    print(
-        "========================"
-    )
-
-
-    # =================================================
     # RAG + LLM
     # =================================================
 
     try:
 
-        answer = generate_rag_answer(
+        answer = await asyncio.wait_for(asyncio.to_thread(generate_rag_answer,
 
             user_query=user_query,
 
@@ -674,12 +592,12 @@ async def ai_recommendation(
             cuisine=cuisine,
 
             budget=effective_budget,
-        )
+        ), timeout=29)
 
     except Exception as e:
 
         print(
-            f"RAG ERROR: {e}",
+            "AI service unavailable.",
             flush=True,
         )
 
@@ -696,9 +614,7 @@ async def ai_recommendation(
     # CLEAN RESPONSE
     # =================================================
 
-    answer = clean_ai_response(
-        answer
-    )
+    answer = safe_answer(clean_ai_response(answer))
 
 
     # =================================================
@@ -711,15 +627,15 @@ async def ai_recommendation(
     search_points = []
 
     if explicit_places:
-        for place in explicit_places:
+        for place in explicit_places[:3]:
             try:
                 resolved = await geocode_place(place)
                 if resolved:
                     search_points.append(resolved)
                 else:
-                    print(f"Could not resolve requested place: {place}", flush=True)
+                    print("Place lookup failed.", flush=True)
             except Exception as e:
-                print(f"Geocoding failed for '{place}': {e}", flush=True)
+                print("Place lookup failed.", flush=True)
     elif latitude is not None and longitude is not None:
         search_points.append({
             "place": "Current location",
@@ -731,6 +647,7 @@ async def ai_recommendation(
     # Search each requested area independently with an overall time limit.
     seen_restaurants = set()
 
+    deadline = asyncio.get_running_loop().time() + 12
     for point in search_points:
         try:
             point_lat = point["latitude"]
@@ -740,16 +657,16 @@ async def ai_recommendation(
                 fetch_restaurants(
                     latitude=point_lat,
                     longitude=point_lon,
-                    radius_km=5,
+                    radius_km=radius_km,
                 ),
-                timeout=35.0,
+                timeout=max(0.01, deadline - asyncio.get_running_loop().time()),
             )
 
             ranked = recommend_restaurants(
                 restaurants=nearby_restaurants,
                 latitude=point_lat,
                 longitude=point_lon,
-                preferred_distance=5,
+                preferred_distance=radius_km,
                 favorite_cuisines=[
                     cuisine
                 ] if cuisine.strip().lower() != "any" else [],
@@ -771,16 +688,9 @@ async def ai_recommendation(
                 restaurants.append(restaurant)
 
         except asyncio.TimeoutError:
-            print(
-                f"Restaurant search timed out for {point.get('place', 'location')}.",
-                flush=True,
-            )
+            print("Restaurant search timed out.", flush=True)
         except Exception as e:
-            print(
-                f"Restaurant recommendation error for "
-                f"{point.get('place', 'location')}: {e}",
-                flush=True,
-            )
+            print("Restaurant search failed.", flush=True)
 
     # Keep the response concise and predictable for the Flutter UI.
     restaurants = restaurants[:10]

@@ -377,6 +377,10 @@ def recommend_restaurants(
         )
 
         # ----------------------------------------------------
+        # Provider way centroids can fall outside the requested search circle.
+        if not 0 <= distance <= preferred_distance:
+            continue
+
         # CALCULATE INDIVIDUAL SCORES
         # ----------------------------------------------------
 
