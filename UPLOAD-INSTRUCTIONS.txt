@@ -1,0 +1,14 @@
+MOODMEAL PUBLIC PRIVACY PAGES
+
+1. Extract this archive. The docs folder contains the files to publish.
+2. Go to https://github.com/jvasu7002/MoodMeal and create a new branch named privacy-pages from master.
+3. Switch to privacy-pages. Upload the entire docs folder, preserving its name and its three HTML files. Commit to privacy-pages, not master.
+4. Settings > Pages > Build and deployment: Deploy from a branch, privacy-pages, /docs, then Save.
+5. Wait for deployment, open both pages without GitHub login, and verify the updated version. If Pages is already configured for other important content, check before switching its source.
+6. For Meta and Google Play, use the live privacy URL; for data deletion use the live deletion URL.
+
+Expected URLs (not verified yet):
+https://jvasu7002.github.io/MoodMeal/privacy-policy.html
+https://jvasu7002.github.io/MoodMeal/delete-account.html
+
+These pages disclose the WhatsApp assistant as a test integration. They do not certify Gemini compliance, age gating, or personal-information filtering. Resolve those safeguards before enabling real customer traffic. Do not change master or deploy the backend as part of this upload.
